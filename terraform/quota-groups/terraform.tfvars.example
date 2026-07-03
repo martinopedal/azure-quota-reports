@@ -1,0 +1,27 @@
+# Example: one group, three subscriptions, two allocations in norwayeast.
+# Copy to terraform.tfvars and edit, then: terraform init && terraform apply
+
+management_group_id = "mg-platform"
+group_name          = "gq-prod"
+display_name        = "Production compute pool"
+
+subscription_ids = [
+  "00000000-0000-0000-0000-000000000001",
+  "00000000-0000-0000-0000-000000000002",
+  "00000000-0000-0000-0000-000000000003",
+]
+
+allocations = [
+  {
+    subscription_id = "00000000-0000-0000-0000-000000000001"
+    location        = "norwayeast"
+    vm_family       = "standardDDv4Family"
+    limit           = 40
+  },
+  {
+    subscription_id = "00000000-0000-0000-0000-000000000002"
+    location        = "norwayeast"
+    vm_family       = "standardDDv4Family"
+    limit           = 20
+  },
+]
