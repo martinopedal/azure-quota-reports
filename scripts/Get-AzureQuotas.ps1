@@ -26,6 +26,17 @@
 .PARAMETER OnlyUsed
     Only include quotas where current usage is greater than zero.
 
+.PARAMETER SkipRegionInfo
+    Skip collection of regional enablement, availability zone mapping, and
+    zonal enablement data. By default this data is gathered per subscription
+    (one ARM 'locations' call each) and written to companion CSV files:
+      *_regions.csv       - one row per region: enablement, category, paired
+                            region, whether availability zones are supported
+                            for the subscription (zonal enablement), and zone
+                            count/mappings.
+      *_zonemappings.csv  - one row per logical->physical availability zone
+                            mapping per subscription and region.
+
 .PARAMETER Quiet
     Suppress terminal table output and informational log messages.
     CSV export and pipeline object output still occur. Warnings and errors are not suppressed.
@@ -94,6 +105,8 @@ param(
 
     [switch]$OnlyUsed,
 
+    [switch]$SkipRegionInfo,
+
     [switch]$Quiet,
 
     [ValidateRange(0, 100)]
@@ -112,22 +125,35 @@ $ErrorActionPreference = 'Stop'
 
 #region Prerequisites
 
-# Detect platform
-$isWindows = $IsWindows -or ($env:OS -eq 'Windows_NT')
-$isMacOS   = $IsMacOS
-$isLinux   = $IsLinux
+# Detect platform.
+# NOTE: $IsWindows/$IsMacOS/$IsLinux are read-only automatic variables in
+# PowerShell 7 (e.g. Azure Cloud Shell). Assigning to them (even via the
+# case-insensitive names $isWindows/$isMacOS/$isLinux) throws
+# "Cannot overwrite variable IsWindows because it is read-only or constant."
+# Use distinct local names instead.
+if (Test-Path variable:IsWindows) {
+    # PowerShell 6+ : automatic platform variables are available.
+    $onWindows = $IsWindows
+    $onMacOS   = $IsMacOS
+    $onLinux   = $IsLinux
+} else {
+    # Windows PowerShell 5.1 : no automatic variables, always Windows.
+    $onWindows = $true
+    $onMacOS   = $false
+    $onLinux   = $false
+}
 
 # Check Azure CLI
 if (-not (Get-Command 'az' -ErrorAction SilentlyContinue)) {
     Write-Error 'Azure CLI (az) is not installed or not found on PATH.'
     Write-Host ''
     Write-Host 'Install Azure CLI for your platform:' -ForegroundColor Yellow
-    if ($isWindows) {
+    if ($onWindows) {
         Write-Host '  winget install Microsoft.AzureCLI' -ForegroundColor Cyan
         Write-Host '  or download from https://aka.ms/installazurecli' -ForegroundColor Cyan
-    } elseif ($isMacOS) {
+    } elseif ($onMacOS) {
         Write-Host '  brew install azure-cli' -ForegroundColor Cyan
-    } elseif ($isLinux) {
+    } elseif ($onLinux) {
         Write-Host '  curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash   (Debian/Ubuntu)' -ForegroundColor Cyan
         Write-Host '  sudo rpm --import https://packages.microsoft.com/keys/microsoft.asc && sudo dnf install azure-cli   (Fedora/RHEL)' -ForegroundColor Cyan
     } else {
@@ -243,6 +269,40 @@ function Get-SafeString {
     param([object]$Value, [string]$Default = '')
     if ($null -eq $Value) { return $Default }
     return "$Value"
+}
+
+function Get-Prop {
+    <#
+    .SYNOPSIS
+        Safely reads a (possibly nested) property from an object without
+        throwing under 'Set-StrictMode -Version Latest'. Returns $Default
+        when any segment along the path is missing or null.
+    .EXAMPLE
+        Get-Prop $item 'metadata.regionType' 'Unknown'
+    #>
+    param(
+        [object]$Object,
+        [Parameter(Mandatory)][string]$Path,
+        [object]$Default = $null
+    )
+    $current = $Object
+    foreach ($segment in $Path.Split('.')) {
+        if ($null -eq $current) { return $Default }
+        if ($current -is [System.Collections.IDictionary]) {
+            if (-not $current.Contains($segment)) { return $Default }
+            $current = $current[$segment]
+            continue
+        }
+        if ($current -is [psobject] -or $current -is [PSCustomObject]) {
+            $member = $current.PSObject.Properties[$segment]
+            if ($null -eq $member) { return $Default }
+            $current = $member.Value
+            continue
+        }
+        return $Default
+    }
+    if ($null -eq $current) { return $Default }
+    return $current
 }
 
 function Limit-String {
@@ -383,7 +443,9 @@ if ($outputDir -and -not (Test-Path $outputDir)) {
 # Derive error file path safely using Path APIs (not regex)
 $outputBase = [System.IO.Path]::GetFileNameWithoutExtension($OutputFile)
 if (-not $outputDir) { $outputDir = Get-Location }
-$errorFile = Join-Path $outputDir "${outputBase}_errors.csv"
+$errorFile        = Join-Path $outputDir "${outputBase}_errors.csv"
+$regionFile       = Join-Path $outputDir "${outputBase}_regions.csv"
+$zoneMappingFile  = Join-Path $outputDir "${outputBase}_zonemappings.csv"
 
 $scanMode = if ($AllLocations) { 'Exhaustive (all locations)' } else { "Targeted ($($Locations -join ', '))" }
 Write-Log "Scan mode: $scanMode"
@@ -395,6 +457,8 @@ Write-Log "Output file: $OutputFile"
 
 $allResults = [System.Collections.Generic.List[PSCustomObject]]::new()
 $allErrors  = [System.Collections.Generic.List[PSCustomObject]]::new()
+$allRegions      = [System.Collections.Generic.List[PSCustomObject]]::new()
+$allZoneMappings = [System.Collections.Generic.List[PSCustomObject]]::new()
 $totalSubs  = $subscriptions.Count
 $subIdx     = 0
 
@@ -403,6 +467,98 @@ foreach ($sub in $subscriptions) {
     $subName = Get-SafeString $sub.name 'Unknown'
     $subId   = Get-SafeString $sub.id   'Unknown'
     Write-Log "[$subIdx/$totalSubs] $subName ($subId)"
+
+    # ---- Regional enablement, zonal enablement, and AZ mappings ----
+    # A single ARM 'locations' call (api-version 2022-12-01) returns, per
+    # region the subscription can access: enablement/category metadata, paired
+    # region, and 'availabilityZoneMappings' (logical->physical zone mapping,
+    # present only when availability zones are enabled for the subscription).
+    if (-not $SkipRegionInfo) {
+        $regionResult = Invoke-AzCli -Arguments @(
+            'rest', '--method', 'get',
+            '--url', "https://management.azure.com/subscriptions/$subId/locations?api-version=2022-12-01",
+            '--output', 'json'
+        )
+
+        if ($regionResult.Success) {
+            $regionItems = @(Get-Prop $regionResult.Data 'value' @())
+            $regionCount = 0
+            $zoneCount   = 0
+            foreach ($region in $regionItems) {
+                if ($null -eq $region) { continue }
+                try {
+                    $regionName = Get-SafeString (Get-Prop $region 'name') 'Unknown'
+
+                    $zoneMaps = @(Get-Prop $region 'availabilityZoneMappings' @())
+                    $zonesSupported = $zoneMaps.Count -gt 0
+
+                    # Flatten logical->physical zone mappings (AZ mapping per sub).
+                    $mappingStrings = @()
+                    foreach ($zm in $zoneMaps) {
+                        if ($null -eq $zm) { continue }
+                        $logical  = Get-SafeString (Get-Prop $zm 'logicalZone') ''
+                        $physical = Get-SafeString (Get-Prop $zm 'physicalZone') ''
+                        $mappingStrings += "$logical=>$physical"
+                        $allZoneMappings.Add([PSCustomObject]@{
+                            SubscriptionName = $subName
+                            SubscriptionId   = $subId
+                            Region           = $regionName
+                            LogicalZone      = $logical
+                            PhysicalZone     = $physical
+                        })
+                        $zoneCount++
+                    }
+
+                    $pairedRegions = @(Get-Prop $region 'metadata.pairedRegion' @())
+                    $pairedRegionName = ''
+                    if ($pairedRegions.Count -gt 0) {
+                        $pairedRegionName = Get-SafeString (Get-Prop $pairedRegions[0] 'name') ''
+                    }
+
+                    $allRegions.Add([PSCustomObject]@{
+                        SubscriptionName    = $subName
+                        SubscriptionId      = $subId
+                        Region              = $regionName
+                        DisplayName         = Get-SafeString (Get-Prop $region 'displayName') ''
+                        RegionalDisplayName = Get-SafeString (Get-Prop $region 'regionalDisplayName') ''
+                        Type                = Get-SafeString (Get-Prop $region 'type') ''
+                        RegionType          = Get-SafeString (Get-Prop $region 'metadata.regionType') ''
+                        RegionCategory      = Get-SafeString (Get-Prop $region 'metadata.regionCategory') ''
+                        GeographyGroup      = Get-SafeString (Get-Prop $region 'metadata.geographyGroup') ''
+                        PhysicalLocation    = Get-SafeString (Get-Prop $region 'metadata.physicalLocation') ''
+                        PairedRegion        = $pairedRegionName
+                        ZonesSupported      = $zonesSupported
+                        ZoneCount           = $zoneMaps.Count
+                        ZoneMappings        = ($mappingStrings -join '; ')
+                    })
+                    $regionCount++
+                } catch {
+                    $allErrors.Add([PSCustomObject]@{
+                        SubscriptionName = $subName
+                        SubscriptionId   = $subId
+                        Location         = Get-SafeString (Get-Prop $region 'name') 'Unknown'
+                        Provider         = 'Microsoft.Resources/locations'
+                        Source           = 'az rest locations'
+                        ErrorMessage     = "Region parse error: $($_.Exception.Message)"
+                        ExitCode         = 0
+                    })
+                }
+            }
+            Write-Log "  Regions: $regionCount region(s), $zoneCount zone mapping(s)" -Level Success
+        } else {
+            $errMsg = Limit-String $regionResult.Error
+            Write-Log "  Regions: FAILED ($errMsg)" -Level Warn
+            $allErrors.Add([PSCustomObject]@{
+                SubscriptionName = $subName
+                SubscriptionId   = $subId
+                Location         = 'all'
+                Provider         = 'Microsoft.Resources/locations'
+                Source           = 'az rest locations'
+                ErrorMessage     = $regionResult.Error
+                ExitCode         = $regionResult.ExitCode
+            })
+        }
+    }
 
     # Resolve locations
     if ($AllLocations) {
@@ -579,6 +735,20 @@ if ($allErrors.Count -gt 0) {
     Write-Log "Logged $($allErrors.Count) failed queries to: $errorFile" -Level Warn
 }
 
+if (-not $SkipRegionInfo) {
+    if ($allRegions.Count -gt 0) {
+        $allRegions | Export-Csv -Path $regionFile -NoTypeInformation -Encoding utf8
+        Write-Log "Exported $($allRegions.Count) region record(s) to: $regionFile" -Level Success
+    } else {
+        Write-Log 'No region data was collected.' -Level Warn
+    }
+
+    if ($allZoneMappings.Count -gt 0) {
+        $allZoneMappings | Export-Csv -Path $zoneMappingFile -NoTypeInformation -Encoding utf8
+        Write-Log "Exported $($allZoneMappings.Count) zone mapping(s) to: $zoneMappingFile" -Level Success
+    }
+}
+
 #endregion Export
 
 #region Terminal output
@@ -648,8 +818,18 @@ if (-not $Quiet) {
     Write-Log "Scan mode             : $scanMode"
     Write-Log "Subscriptions scanned : $($subscriptions.Count)"
     Write-Log "Total quota records   : $($allResults.Count)"
+    if (-not $SkipRegionInfo) {
+        Write-Log "Region records        : $($allRegions.Count)"
+        Write-Log "Zone mappings         : $($allZoneMappings.Count)"
+    }
     Write-Log "Failed queries        : $($allErrors.Count)"
     Write-Log "Output                : $OutputFile"
+    if (-not $SkipRegionInfo -and $allRegions.Count -gt 0) {
+        Write-Log "Regions               : $regionFile"
+    }
+    if (-not $SkipRegionInfo -and $allZoneMappings.Count -gt 0) {
+        Write-Log "Zone mappings file    : $zoneMappingFile"
+    }
     if ($allErrors.Count -gt 0) {
         Write-Log "Error log             : $errorFile"
     }

@@ -2,7 +2,9 @@
 
 Azure has no built-in way to see quota usage across all your subscriptions in one place. The portal shows one subscription at a time, and `az vm list-usage` only covers a single region. If you manage multiple subscriptions, spotting a quota that is about to block a deployment means clicking through dozens of pages or writing your own wrapper.
 
-This script does that for you. It queries compute and network quota usage across all your subscriptions, exports the results to CSV, and flags quotas approaching their limits in the terminal.
+This script does that for you. It queries compute and network quota usage across all your subscriptions, exports the results to CSV, and flags quotas approaching their limits in the terminal. It also reports regional enablement, per-subscription availability zone mappings, and zonal enablement.
+
+To act on what you find, the repository also ships tooling to deploy **quota groups**, which pool compute quota across subscriptions so you can rebalance headroom without a support ticket. See [Deploying quota groups](#deploying-quota-groups).
 
 ## Requirements
 
@@ -15,6 +17,7 @@ This script does that for you. It queries compute and network quota usage across
 - Windows
 - macOS
 - Linux
+- Azure Cloud Shell (PowerShell)
 
 ### Installing prerequisites
 
@@ -36,6 +39,8 @@ This script does that for you. It queries compute and network quota usage across
 | Other | https://aka.ms/installazurecli |
 
 The script checks for both prerequisites on startup and provides platform-specific install instructions if anything is missing.
+
+In Azure Cloud Shell (PowerShell) both prerequisites are preinstalled and you are already signed in, so you can run the script directly with the default `-AuthMode CurrentSession`.
 
 ## Quick start
 
@@ -116,6 +121,7 @@ For use on Azure VMs, containers, or other resources with a managed identity ass
 | SubscriptionIds | string[] | all enabled | Filter to specific subscription IDs |
 | OutputFile | string | AzureQuotas_TIMESTAMP.csv | Path for the output CSV |
 | OnlyUsed | switch | false | Exclude quotas with zero usage |
+| SkipRegionInfo | switch | false | Skip regional enablement, availability zone mapping, and zonal enablement collection |
 | Quiet | switch | false | Suppress terminal output and info logs |
 | HighUsageThreshold | int | 80 | Percentage threshold for the high-usage warning table |
 | AuthMode | string | CurrentSession | Authentication method |
@@ -167,6 +173,39 @@ dev-sandbox,bbbb-4444-5555-6666,westeurope,Microsoft.Compute,Total Regional vCPU
 
 If any queries fail, a separate `_errors.csv` file is created alongside the main output. It contains the subscription, location, provider, error message, and exit code for each failed query.
 
+### Region and availability zone CSVs
+
+Unless `-SkipRegionInfo` is passed, the script makes one Azure Resource Manager `locations` call (api-version `2022-12-01`) per subscription and writes two companion files next to the main output:
+
+`_regions.csv` (regional and zonal enablement): one row per region the subscription can access.
+
+| Column | Description |
+|---|---|
+| SubscriptionName | Display name of the subscription |
+| SubscriptionId | Subscription GUID |
+| Region | Region short name (e.g. `norwayeast`) |
+| DisplayName | Region display name |
+| RegionalDisplayName | Region display name with geography prefix |
+| Type | `Region` or `EdgeZone` |
+| RegionType | `Physical` or `Logical` |
+| RegionCategory | `Recommended`, `Other`, or `Extended` |
+| GeographyGroup | Geography group (e.g. `Europe`) |
+| PhysicalLocation | Physical city, when published |
+| PairedRegion | Paired region for the subscription |
+| ZonesSupported | `True` when availability zones are enabled for the subscription in the region (zonal enablement) |
+| ZoneCount | Number of availability zones available to the subscription |
+| ZoneMappings | Logical to physical zone mapping, e.g. `1=>norwayeast-az1; 2=>norwayeast-az3; 3=>norwayeast-az2` |
+
+`_zonemappings.csv` (availability zone mapping per subscription): one row per logical to physical zone mapping. Because the physical zone that backs logical zone `1` differs between subscriptions, this file lets you align zonal deployments across subscriptions.
+
+| Column | Description |
+|---|---|
+| SubscriptionName | Display name of the subscription |
+| SubscriptionId | Subscription GUID |
+| Region | Region short name |
+| LogicalZone | Logical zone as seen in the subscription (`1`, `2`, `3`) |
+| PhysicalZone | Underlying physical zone (e.g. `norwayeast-az1`) |
+
 ## Examples
 
 Collect quotas from norwayeast for all subscriptions:
@@ -199,6 +238,61 @@ Export to JSON:
 
 ```powershell
 ./scripts/Get-AzureQuotas.ps1 -Quiet | ConvertTo-Json | Set-Content quotas.json
+```
+
+## Deploying quota groups
+
+`Get-AzureQuotas.ps1` only reads. Once you know where quota is tight, a **quota
+group** (`Microsoft.Quota/groupQuotas`) lets you pool IaaS compute (VM family
+vCPU) quota across subscriptions under a management group. Headroom moves
+between subscriptions with a `PATCH`, so you only raise a Microsoft
+capacity-review increase request for the group total, not per subscription.
+
+Scope and rules:
+
+- IaaS compute only (VM family vCPUs). Network and storage are not in scope.
+- A subscription belongs to one quota group at a time.
+- On enrollment the group pool starts at 0; existing subscription limits are unchanged.
+- An allocation `limit` is the new absolute per-subscription cap for a family in a region, not a delta. The sum of allocations cannot exceed the group total.
+
+Required RBAC: `GroupQuota Request Operator` on the management group,
+`Quota Request Operator` and `Reader` on each subscription.
+
+### Imperative (PowerShell, Cloud Shell friendly)
+
+[`scripts/New-AzureQuotaGroup.ps1`](scripts/New-AzureQuotaGroup.ps1) drives the
+control plane through `az rest` (api-version `2025-09-01`). It supports
+`-WhatIf` for a dry run.
+
+```powershell
+# Register providers, create the group, and enroll subscriptions
+./scripts/New-AzureQuotaGroup.ps1 -Action Setup `
+    -ManagementGroupId mg-platform -GroupName gq-prod -DisplayName 'Production pool' `
+    -SubscriptionIds sub-a,sub-b,sub-c
+
+# Transfer quota from the pool: cap sub-a at 40 vCPUs for a family in norwayeast
+./scripts/New-AzureQuotaGroup.ps1 -Action Allocate `
+    -ManagementGroupId mg-platform -GroupName gq-prod -SubscriptionIds sub-a `
+    -Location norwayeast -VMFamily standardDDv4Family -Limit 40
+
+# Read the group limits for a region
+./scripts/New-AzureQuotaGroup.ps1 -Action Show `
+    -ManagementGroupId mg-platform -GroupName gq-prod -Location norwayeast
+```
+
+Actions: `Setup`, `Create`, `Enroll`, `Allocate`, `Show`. Discover VM family
+names with `az vm list-usage --location <region> --query "[].name.value" -o tsv`.
+
+### Declarative (Terraform, AzAPI)
+
+[`terraform/quota-groups/`](terraform/quota-groups/) manages the full lifecycle
+(create, enroll, allocate) with the AzAPI provider, the only full-lifecycle IaC
+path today. See its [README](terraform/quota-groups/README.md).
+
+```bash
+cd terraform/quota-groups
+cp terraform.tfvars.example terraform.tfvars   # then edit
+terraform init && terraform apply
 ```
 
 ## Troubleshooting
